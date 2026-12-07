@@ -158,41 +158,31 @@ def elevator_detail_stats(reg_code: str):
 @router.get("/dag-flow/{task_ref}")
 def dag_flow(task_ref: str):
     """DAG流程可视化数据：展示派发-领取-回执完整链路"""
-    # 从dispatch_feature获取派发数据
-    import sqlite3
-    from pathlib import Path
-    import os
+    from app import dispatch_store
 
-    path = Path(os.environ.get("DISPATCH_DB", "runtime/dispatch.sqlite3"))
+    # Old references and new task ids may both be used to query; each task's
+    # real dispatch/claim/receipt chain is reported independently.
+    tasks = dispatch_store.tasks_for_reference_or_task(task_ref)
     nodes: list[dict[str, Any]] = []
     edges: list[dict[str, Any]] = []
 
-    if path.exists():
-        conn = sqlite3.connect(path, timeout=10)
-        conn.row_factory = sqlite3.Row
-        rows = conn.execute(
-            "SELECT * FROM tasks WHERE task_ref=? OR task_id=? ORDER BY id",
-            (task_ref, task_ref),
-        ).fetchall()
-        conn.close()
-
-        node_id = 1
-        for row in rows:
-            data = dict(row)
-            nodes.append({
-                "id": node_id,
-                "label": data.get("task_type", "未知"),
-                "status": data.get("status", "pending"),
-                "detail": {
-                    "task_id": data.get("task_id"),
-                    "worker": data.get("worker"),
-                    "created": data.get("created_at"),
-                    "completed": data.get("completed_at"),
-                },
-            })
-            if node_id > 1:
-                edges.append({"from": node_id - 1, "to": node_id})
-            node_id += 1
+    node_id = 1
+    for task in tasks:
+        nodes.append({
+            "id": node_id,
+            "label": task.get("task_type", "未知"),
+            "status": task.get("status", "pending"),
+            "detail": {
+                "task_id": task.get("task_id"),
+                "reference": task.get("reference"),
+                "worker": task.get("worker"),
+                "created": task.get("created_at"),
+                "completed": task.get("completed_at"),
+            },
+        })
+        if node_id > 1:
+            edges.append({"from": node_id - 1, "to": node_id})
+        node_id += 1
 
     return {
         "task_ref": task_ref,

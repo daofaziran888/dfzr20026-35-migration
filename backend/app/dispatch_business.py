@@ -1,17 +1,21 @@
-"""真实派发业务工作流：异步任务入队、租约领取、回执确认、路由匹配。"""
+"""真实派发业务工作流：异步任务入队、租约领取、回执确认、路由匹配。
+
+The business queue is authoritative for shared jobs.  It shares
+:mod:`app.dispatch_store` with the legacy entry point so a migrated delivery
+keeps a single lease: the old client may still acknowledge the original lease,
+the new client may renew it, and neither surface can hand the same job out twice.
+"""
+
 from __future__ import annotations
 
-from datetime import datetime, timedelta
-from contextlib import contextmanager
-import os
-from pathlib import Path
+from datetime import datetime
 import sqlite3
-import time
-from uuid import uuid4
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
+
+from app import dispatch_store
 
 router = APIRouter(prefix="/api/business", tags=["业务工作流"])
 
@@ -39,192 +43,66 @@ class LeaseRenewRequest(BaseModel):
     duration_minutes: int = Field(default=30, ge=5, le=480, description="续约时长(分钟)")
 
 
-@contextmanager
-def dispatch_db():
-    path = Path(os.environ.get("DISPATCH_DB", "runtime/dispatch.sqlite3"))
-    path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path, timeout=10)
-    conn.row_factory = sqlite3.Row
-    try:
-        with conn:
-            conn.execute("""CREATE TABLE IF NOT EXISTS tasks (
-                id INTEGER PRIMARY KEY,
-                task_id TEXT UNIQUE NOT NULL,
-                task_type TEXT NOT NULL,
-                task_ref TEXT NOT NULL,
-                message TEXT NOT NULL,
-                priority INTEGER DEFAULT 1,
-                target_endpoint TEXT,
-                status TEXT DEFAULT 'pending',
-                worker TEXT,
-                token TEXT,
-                lease_until REAL,
-                result TEXT,
-                summary TEXT,
-                created_at REAL,
-                dispatched_at REAL,
-                completed_at REAL
-            )""")
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS route_rules ("
-                "id INTEGER PRIMARY KEY,"
-                "message_type TEXT NOT NULL,"
-                "endpoint_name TEXT NOT NULL,"
-                "priority INTEGER DEFAULT 1,"
-                "enabled INTEGER DEFAULT 1,"
-                "UNIQUE(message_type, endpoint_name)"
-                ")"
-            )
-            conn.execute("BEGIN IMMEDIATE")
-            yield conn
-    finally:
-        conn.close()
-
-
-def _resolve_endpoint(message_type: str, conn) -> str | None:
-    """根据消息类型自动匹配目标端"""
-    row = conn.execute(
-        "SELECT endpoint_name FROM route_rules WHERE message_type=? AND enabled=1 "
-        "ORDER BY priority LIMIT 1",
-        (message_type,),
-    ).fetchone()
-    return row["endpoint_name"] if row else None
-
-
 @router.post("/dispatch")
 def create_dispatch(req: DispatchRequest):
     """创建派发任务：根据消息类型自动匹配目标端并入队"""
-    with dispatch_db() as conn:
-        task_id = f"TASK-{datetime.now().strftime('%Y%m%d%H%M%S')}-{uuid4().hex[:6]}"
-        target = _resolve_endpoint(req.task_type, conn)
-        now = time.time()
-        conn.execute(
-            "INSERT INTO tasks(task_id,task_type,task_ref,message,priority,target_endpoint,"
-            "status,created_at) VALUES (?,?,?,?,?,?,?,?)",
-            (task_id, req.task_type, req.task_ref, req.message, req.priority,
-             target, "pending", now),
-        )
-        return {
-            "ok": True,
-            "task_id": task_id,
-            "target_endpoint": target or "待路由",
-            "status": "pending",
-            "message": f"任务{task_id}已入队",
-        }
+    return dispatch_store.create_task(req.task_type, req.task_ref, req.message, req.priority)
 
 
 @router.post("/claim")
 def claim_task(req: ClaimRequest):
-    """领取任务：分配租约令牌，设置60分钟默认有效期"""
-    with dispatch_db() as conn:
-        now = time.time()
-        row = conn.execute(
-            "SELECT id,task_id,task_type,message FROM tasks "
-            "WHERE status='pending' OR (status='claimed' AND lease_until<=?) "
-            "ORDER BY priority DESC, created_at LIMIT 1",
-            (now,),
-        ).fetchone()
-        if row is None:
-            raise HTTPException(409, detail="暂无可领取的任务")
-        token = uuid4().hex
-        lease_until = now + 3600  # 60 minutes
-        conn.execute(
-            "UPDATE tasks SET status='claimed',worker=?,token=?,lease_until=?,"
-            "dispatched_at=? WHERE id=?",
-            (req.worker or req.worker_id, token, lease_until, now, row["id"]),
-        )
-        return {
-            "ok": True,
-            "task_id": row["task_id"],
-            "task_type": row["task_type"],
-            "token": token,
-            "lease_until": lease_until,
-            "lease_until_readable": datetime.fromtimestamp(lease_until).isoformat(),
-        }
+    """领取任务：分配租约令牌。已完成的任务永远不会被再次领取。"""
+    return dispatch_store.claim_task(req.worker or req.worker_id)
 
 
 @router.post("/ack")
 def acknowledge_task(req: AckRequest):
-    """回执确认：验证租约令牌，记录完成时间和结果"""
-    with dispatch_db() as conn:
-        now = time.time()
-        row = conn.execute(
-            "SELECT * FROM tasks WHERE token=? AND status='claimed'", (req.token,)
-        ).fetchone()
-        if row is None:
-            raise HTTPException(404, detail="租约无效或任务不存在")
-        if row["lease_until"] < now:
-            raise HTTPException(409, detail="租约已过期，请重新领取")
-        conn.execute(
-            "UPDATE tasks SET status='completed',result=?,summary=?,completed_at=? "
-            "WHERE id=?",
-            (req.result, req.summary, now, row["id"]),
-        )
-        return {
-            "ok": True,
-            "task_id": row["task_id"],
-            "status": "completed",
-            "dispatch_to_complete_hours": round(
-                (now - row["created_at"]) / 3600, 2
-            ),
-        }
+    """回执确认：合法回复原租约；重复回执返回原完成记录，不重复办理。"""
+    return dispatch_store.acknowledge_task(req.token, req.result, req.summary)
 
 
 @router.post("/renew-lease")
 def renew_lease(req: LeaseRenewRequest):
-    """续约：延长租约令牌有效期"""
-    with dispatch_db() as conn:
-        now = time.time()
-        row = conn.execute(
-            "SELECT * FROM tasks WHERE token=? AND status='claimed'", (req.token,)
-        ).fetchone()
-        if row is None:
-            raise HTTPException(404, detail="租约不存在")
-        new_lease = max(now, row["lease_until"]) + req.duration_minutes * 60
-        conn.execute("UPDATE tasks SET lease_until=? WHERE id=?", (new_lease, row["id"]))
-        return {
-            "ok": True,
-            "task_id": row["task_id"],
-            "lease_until": new_lease,
-            "lease_until_readable": datetime.fromtimestamp(new_lease).isoformat(),
-        }
+    """续约：延长原租约令牌的有效期，现场无需丢弃已合法取得的凭证。"""
+    return dispatch_store.renew_task_lease(req.token, req.duration_minutes)
 
 
 @router.post("/auto-release-expired")
 def auto_release_expired():
     """自动释放过期租约：将超时未完成的claimed任务重置为pending"""
-    with dispatch_db() as conn:
-        now = time.time()
-        cursor = conn.execute(
-            "UPDATE tasks SET status='pending',worker=NULL,token=NULL,"
-            "lease_until=NULL,dispatched_at=NULL "
-            "WHERE status='claimed' AND lease_until<?",
-            (now,),
-        )
-        count = cursor.rowcount
-        return {"ok": True, "released_count": count, "message": f"已释放{count}条过期租约"}
+    return dispatch_store.auto_release_expired()
 
 
 @router.get("/tasks")
 def list_tasks(
-    status: str | None = Query(None),
-    task_type: str | None = Query(None),
+    status: str | None = None,
+    task_type: str | None = None,
+    reference: str | None = Query(None, description="旧投递引用或任务关联编号"),
+    task_id: str | None = None,
     limit: int = Query(50, ge=1, le=200),
 ):
     """列出业务任务列表"""
-    with dispatch_db() as conn:
-        query = "SELECT * FROM tasks WHERE 1=1"
-        params: list[Any] = []
-        if status:
-            query += " AND status=?"
-            params.append(status)
-        if task_type:
-            query += " AND task_type=?"
-            params.append(task_type)
-        query += " ORDER BY id DESC LIMIT ?"
-        params.append(limit)
-        rows = conn.execute(query, params).fetchall()
-        return [dict(row) for row in rows]
+    return dispatch_store.list_tasks(
+        status=status,
+        task_type=task_type,
+        reference=reference,
+        task_id=task_id,
+        limit=limit,
+    )
+
+
+@router.get("/tasks/{task_id}")
+def task_detail(task_id: str):
+    """按任务编号或旧引用找回实际业务任务及其迁移快照。"""
+    task = dispatch_store.find_task(task_id)
+    if task is None:
+        raise HTTPException(404, detail=f"任务{task_id}不存在")
+    return task
+
+
+@router.get("/mode")
+def mode() -> dict[str, Any]:
+    return {"mode": dispatch_store.get_mode()}
 
 
 @router.post("/route-rules")
@@ -234,7 +112,7 @@ def add_route_rule(
     priority: int = Query(1),
 ):
     """注册路由规则：消息类型到目标端的映射"""
-    with dispatch_db() as conn:
+    with dispatch_store.transaction() as conn:
         try:
             conn.execute(
                 "INSERT INTO route_rules(message_type,endpoint_name,priority) VALUES (?,?,?)",
@@ -248,11 +126,15 @@ def add_route_rule(
 @router.get("/route-rules")
 def list_route_rules():
     """列出所有路由规则"""
-    with dispatch_db() as conn:
+    conn = dispatch_store.connect()
+    try:
+        dispatch_store.ensure_schema(conn)
         rows = conn.execute(
             "SELECT * FROM route_rules ORDER BY message_type,priority"
         ).fetchall()
         return [dict(row) for row in rows]
+    finally:
+        conn.close()
 
 
 @router.get("/rescue-time-calc/{rescue_id}")
